@@ -24,6 +24,7 @@ Long-term menu bar macOS app showing your current egress country/region. **Two-p
 ## Prerequisites
 
 - **Xcode 16+** (only Command Line Tools won't build an `.app` bundle)
+- Use **Xcode 27+** for builds targeting macOS 27 users. Older compilers omit the expanded-interface delegate and retain the legacy click handling.
 - **macOS 15+** runtime
 - Swift 6 strict concurrency enabled
 
@@ -83,6 +84,7 @@ hundreds of lines into the main session.
 - `CLGeocoder` is rate-limited by Apple; always rely on `RegionMapper`'s in-actor cache before issuing a new request.
 - `IPService` does **not** retry internally (single attempt per `refresh()` call). The scheduler is the retry layer — via periodic timer + network events. Don't re-add exponential backoff inside IPService; a failed fetch for an unreachable upstream would hammer the host for ~45 s.
 - `NSPopover` dismiss timing can be flaky under focus steal. The popover is already `.applicationDefined` (not `.transient`), with a three-way dismiss net in `StatusBarController.installDismissMonitors` — `NSEvent.addGlobalMonitorForEvents` + app-resign-active + popover-window-resign-key. That IS the workaround (not a hypothetical); if dismissal regresses, extend those monitors rather than switching back to `.transient`.
+- On macOS 27+, `NSStatusItemExpandedInterfaceDelegate` owns left clicks. A single press can trigger the dismiss monitors before AppKit delivers the button action. Test with real mouse events, since `performClick` skips that ordering. Click twice and wait one second — the popover must stay closed. Reopen immediately after closing, then click outside and verify it stays closed. Right-click with the popover both open and closed — only the context menu should remain visible.
 - The hand-written `project.pbxproj` uses a consistent ID scheme (`AA0000...`). When Xcode adds new files, it inserts its own UUIDs — fine; don't try to enforce the old scheme.
 - The popover anchors to an **invisible NSWindow** rather than directly to the menu-bar button (see `StatusBarController.openPopover`). This is the workaround for NSPopover sliding sideways when the widget reflows. **Re-verify on every macOS major upgrade**: open popover → click refresh several times → popover must stay put. If it drifts even one pixel, the workaround has regressed and we need to fall back to a custom NSPanel implementation.
 - `URLProtocolMock` (in `HereTests/Support/`) keeps its `handler` in a class-static slot. Swift Testing's `.serialized` only orders tests **within** a suite — different suites still run in parallel. Two suites both poking that single slot will race (we hit this when `UpdateCheckerTests` and `IPWhoIsProviderTests` collided over a 503 vs URLError handler). When you write a new mocked-URLSession suite, give it its own `URLProtocol` subclass (see `UpdateMockURLProtocol` inside `UpdateCheckerTests.swift`) instead of sharing the global one.

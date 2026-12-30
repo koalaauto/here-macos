@@ -85,8 +85,18 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         guard let button = statusItem.button else { return }
         button.target = self
         button.action = #selector(handleClick(_:))
-        button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         button.imagePosition = .imageOnly
+        #if compiler(>=6.4)
+        if #available(macOS 27, *) {
+            // A second press can deactivate Here before the button action
+            // arrives. Let AppKit own the left-click session so a dismissal
+            // can't turn that same press into another open.
+            statusItem.expandedInterfaceDelegate = self
+            button.sendAction(on: .rightMouseUp)
+            return
+        }
+        #endif
+        button.sendAction(on: [.leftMouseUp, .rightMouseUp])
     }
 
     @objc private func handleClick(_ sender: NSStatusBarButton) {
@@ -207,10 +217,21 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         render()
     }
 
-    private func closePopover() {
-        removeDismissMonitors()
+    private func closePopover(animated: Bool = false) {
+        guard popoverOpen else { return }
         popoverOpen = false
-        popoverHost.popover.performClose(nil)
+        removeDismissMonitors()
+        let popover = popoverHost.popover
+        #if compiler(>=6.4)
+        if #available(macOS 27, *) {
+            // cancel() can synchronously call the end delegate. Clear the
+            // open flag first, and finish local dismissals before a new press.
+            statusItem.expandedInterfaceSession?.cancel()
+            popover.animates = animated
+        }
+        #endif
+        if popover.isShown { popover.performClose(nil) }
+        popover.animates = true
         anchorWindow?.orderOut(nil)
         anchorWindow = nil
         render()
@@ -282,16 +303,10 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
 
     nonisolated func popoverDidClose(_ notification: Notification) {
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.popoverOpen = false
-            self.removeDismissMonitors()
-            // Reclaim the invisible anchor window on close paths that
-            // don't route through `closePopover()` — e.g. Esc, or
-            // NSPopover dismissing itself. Otherwise a `.statusBar`-level
-            // hidden window lingers until the next open.
-            self.anchorWindow?.orderOut(nil)
-            self.anchorWindow = nil
-            self.render()
+            // Esc can close the popover independently. A delayed callback
+            // from the previous session must not tear down a new one.
+            guard let self, !self.popoverHost.popover.isShown else { return }
+            self.closePopover()
         }
     }
 
@@ -315,9 +330,9 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         let quitItem = NSMenuItem(title: String(localized: "Quit Here"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.addItem(quitItem)
 
-        statusItem.menu = menu
-        statusItem.button?.performClick(nil)
-        statusItem.menu = nil
+        // Simulating a button click here would also start a popover session.
+        guard let button = statusItem.button else { return }
+        menu.popUp(positioning: nil, at: NSPoint(x: button.bounds.minX, y: button.bounds.maxY), in: button)
     }
 
     @objc private func contextRefresh() {
@@ -567,3 +582,17 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         }
     }
 }
+
+#if compiler(>=6.4)
+@available(macOS 27, *)
+extension StatusBarController: @MainActor NSStatusItemExpandedInterfaceDelegate {
+    func statusItem(_ statusItem: NSStatusItem, didBegin session: NSStatusItemExpandedInterfaceSession) {
+        openPopover()
+        if !popoverOpen { session.cancel() }
+    }
+
+    func statusItemDidEndExpandedInterfaceSession(_ statusItem: NSStatusItem, animated: Bool) {
+        closePopover(animated: animated)
+    }
+}
+#endif
